@@ -17,6 +17,7 @@
   .ticket h2 { font-size: 15px; margin: 0; }
   .price { font-size: 20px; font-weight: 700; margin-top: 6px; }
   .better { color: #0b7a43; font-weight: 600; }
+  .win { margin-top: 6px; padding-top: 6px; border-top: 1px solid #dfe3e8; }
   details { margin: 16px 0; }
   summary { cursor: pointer; font-weight: 600; }
   #side { display: flex; flex-direction: column; }
@@ -58,6 +59,7 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const sum = (items, f) => items.reduce((total, item) => total + f(item), 0);
 const num = n => Number(n.toPrecision(3)).toLocaleString('ru-RU');
+const oneDigit = n => n.toLocaleString('ru-RU', { maximumFractionDigits: 1 });
 
 async function getJson(path) {
   const response = await fetch(API + path);
@@ -90,6 +92,9 @@ function analyse(prizes, game) {
     oneIn: ticketsLeft / top.prizesRemaining,
     // How many times better the top-prize chance is now than when the game started.
     better: (top.prizesRemaining / top.totalPrizes) / shareLeft,
+    odds,
+    averageWin: sum(small, t => prizeAmount(t) * t.totalPrizes) / sum(small, t => t.totalPrizes),
+    // Share of the money spent on many tickets that comes back.
     smallReturn: sum(small, t => prizeAmount(t) * t.totalPrizes) / (printed * game.price),
   };
 }
@@ -103,7 +108,9 @@ function ticketHtml(t) {
       <div>Главный приз: ${esc(t.top.prizeDescription)}</div>
       <div>Не выиграно: <b>${t.top.prizesRemaining} из ${t.top.totalPrizes}</b></div>
       <div>Осталось билетов: примерно ${num(t.ticketsLeft)} (${Math.round(t.shareLeft * 100)}%)</div>
-      <div>Шанс: 1 к ${num(t.oneIn)}, <span class="better">в ${t.better.toLocaleString('ru-RU', { maximumFractionDigits: 1 })} раза лучше, чем на старте</span></div>
+      <div>Шанс: 1 к ${num(t.oneIn)}, <span class="better">в ${oneDigit(t.better)} раза лучше, чем на старте</span></div>
+      <div class="win">Выигрывает 1 билет из ${oneDigit(t.odds)}. Средний выигрыш $${t.averageWin.toFixed(0)} при цене $${t.game.price}: <b>×${oneDigit(t.averageWin / t.game.price)}</b></div>
+      <div>Если покупать много: потратили $100, вернулось около <b>$${(t.smallReturn * 100).toFixed(0)}</b></div>
     </div>
   </article>`;
 }
@@ -118,7 +125,6 @@ async function showTickets() {
   const good = alive.filter(t => t.better >= 1.1).sort((a, b) => b.better - a.better);
   const buy = good.filter(t => t.shareLeft >= NEARLY_SOLD_OUT);
   const rare = good.filter(t => t.shareLeft < NEARLY_SOLD_OUT);
-  const back = sum(buy, t => t.smallReturn) / buy.length;
 
   $('tickets').innerHTML = `
     <div class="muted">Сверху билеты, где главных призов осталось много, а самих билетов мало.</div>
@@ -129,7 +135,7 @@ async function showTickets() {
       ${rare.map(ticketHtml).join('')}</details>
     <p class="muted">Не показаны: ${all.length - open.length} закрытых игр, ${open.length - alive.length} игр без главного приза и ${alive.length - good.length} игр, где шанс почти такой же, как на старте, или хуже.</p>
     <p class="muted">Число билетов — оценка по остатку мелких призов: лотерея его не публикует. «Не выиграно» значит «приз ещё не забрали»: счастливый билет мог быть уже продан.</p>
-    <p class="muted">Билеты остаются игрой в минус: из каждых $10 мелкими призами (до $${SMALL_PRIZE}) возвращается в среднем около $${(back * 10).toFixed(0)}.</p>`;
+    <p class="muted">Средний выигрыш и возврат посчитаны по призам до $${SMALL_PRIZE}: крупные выпадают слишком редко, чтобы на них рассчитывать. Выигрышем считается и билет, который вернул только свою цену.</p>`;
 }
 
 showTickets().catch(error => { $('tickets').textContent = `Не удалось загрузить билеты: ${error.message}`; });
