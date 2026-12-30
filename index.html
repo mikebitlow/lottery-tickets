@@ -12,7 +12,8 @@
   #list { overflow-y: auto; padding: 20px; }
   h1 { font-size: 22px; margin: 0 0 4px; }
   .muted { color: #5b6575; font-size: 13px; }
-  .ticket { display: grid; grid-template-columns: 112px 1fr; gap: 14px; background: #fff; border: 1px solid #dfe3e8; border-radius: 8px; padding: 12px; margin: 12px 0; }
+  .ticket { display: grid; grid-template-columns: 112px 1fr; gap: 14px; background: #fff; border: 1px solid #dfe3e8; border-radius: 8px; padding: 12px; margin: 12px 0; cursor: pointer; }
+  .ticket.picked { border-color: #e8710a; box-shadow: 0 0 0 1px #e8710a; }
   .ticket img { width: 112px; border-radius: 4px; display: block; }
   .ticket h2 { font-size: 15px; margin: 0; }
   .price { font-size: 20px; font-weight: 700; margin-top: 6px; }
@@ -53,6 +54,7 @@ const API = 'https://www.masslottery.com/api';
 // so an open game below this share is most likely gone from the stores.
 const NEARLY_SOLD_OUT = 0.10;
 const SMALL_PRIZE = 500;
+const WIN_DAYS = 90;
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
@@ -94,7 +96,7 @@ function analyse(prizes, game) {
 }
 
 function ticketHtml(t) {
-  return `<article class="ticket">
+  return `<article class="ticket" data-game="${esc(t.game.identifier)}" data-name="${esc(t.game.name.trim())}">
     <div><img src="https:${esc(t.game.icon.url)}?w=224" alt=""><div class="price">$${t.game.price}</div></div>
     <div>
       <h2>${esc(t.game.name.trim())}</h2>
@@ -119,7 +121,7 @@ async function showTickets() {
   const rare = good.filter(t => t.shareLeft < NEARLY_SOLD_OUT);
 
   $('tickets').innerHTML = `
-    <div class="muted">Сверху билеты, где главных призов осталось много, а самих билетов мало.</div>
+    <div class="muted">Сверху билеты, где главных призов осталось много, а самих билетов мало. Нажмите на билет: магазины, где он недавно выигрывал, станут оранжевыми.</div>
     ${buy.slice(0, 10).map(ticketHtml).join('')}
     <details><summary>Ещё ${buy.length - 10}: шанс тоже лучше стартового</summary>${buy.slice(10).map(ticketHtml).join('')}</details>
     <details><summary>Почти распроданы: ${rare.length}</summary>
@@ -144,7 +146,12 @@ const mapReady = map.once('load').then(() => {
   map.addSource('stores', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
   map.addLayer({
     id: 'stores', type: 'circle', source: 'stores',
-    paint: { 'circle-radius': 8, 'circle-color': '#0b7a43', 'circle-stroke-width': 2, 'circle-stroke-color': '#fff' },
+    layout: { 'circle-sort-key': ['case', ['get', 'won'], 1, 0] },   // orange dots on top
+    paint: {
+      'circle-radius': ['case', ['get', 'won'], 11, 8],
+      'circle-color': ['case', ['get', 'won'], '#e8710a', '#0b7a43'],
+      'circle-stroke-width': 2, 'circle-stroke-color': '#fff',
+    },
   });
   map.on('mouseenter', 'stores', () => { map.getCanvas().style.cursor = 'pointer'; });
   map.on('mouseleave', 'stores', () => { map.getCanvas().style.cursor = ''; });
@@ -157,6 +164,69 @@ function milesFromMe(longitude, latitude) {
   return miles.toLocaleString('ru-RU', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + ' мили';
 }
 let lastSearch = 0;
+let stores = [];     // the nearest first
+let picked = null;   // the ticket card chosen in the list
+
+function drawStores(won, inView) {
+  map.getSource('stores').setData({
+    type: 'FeatureCollection',
+    features: stores.map(s => ({
+      type: 'Feature',
+      properties: { name: s.name, address: `${s.address}, ${s.city}`, phone: s.phone, won: won.includes(s) },
+      geometry: { type: 'Point', coordinates: [s.longitude, s.latitude] },
+    })),
+  });
+  const bounds = new maplibregl.LngLatBounds(me.getLngLat(), me.getLngLat());
+  inView.forEach(s => bounds.extend([s.longitude, s.latitude]));
+  map.fitBounds(bounds, { padding: 50, maxZoom: 15 });
+}
+
+const placeKey = (name, city) => `${name}|${city}`.toUpperCase().replace(/[^A-Z0-9|]/g, '');
+
+// Nobody publishes what each store has in stock. A recent big win at a store
+// at least shows that the game was sold there.
+async function findWins(game, around) {
+  // This filter is case-sensitive: "Worcester" works, "WORCESTER" finds nothing.
+  const cities = [...new Set(around.map(s => s.city.toLowerCase().replace(/\b[a-z]/g, c => c.toUpperCase())))];
+  const since = new Date(Date.now() - WIN_DAYS * 24 * 3600 * 1000).toISOString().slice(0, 10);
+  const query = new URLSearchParams({ start_index: 0, count: 1000, games: game, cities: cities.join(','), date_from: since });
+  const wins = (await getJson(`/v1/winners/query?${query}`)).pageOfWinners;
+  const places = new Set(wins.map(w => placeKey(w.retailer, w.retailer_location)));
+  return around.filter(s => places.has(placeKey(s.name, s.city)));
+}
+
+async function refreshMap() {
+  if (!stores.length) { $('status').textContent = 'Сначала укажите место: кнопка «Где я» или щелчок по карте.'; return; }
+  const nearest = stores.slice(0, 25);
+  if (!picked) {
+    drawStores([], nearest);
+    $('status').textContent = `Магазинов на карте: ${stores.length}. Ближайший: ${stores[0].name}, ${milesFromMe(stores[0].longitude, stores[0].latitude)}. Другое место — щёлкните по карте.`;
+    return;
+  }
+  const card = picked, around = stores;
+  drawStores([], nearest);
+  $('status').textContent = 'Ищу, где он выигрывал…';
+  try {
+    const won = await findWins(card.dataset.game, around);
+    if (card !== picked || around !== stores) return;   // another ticket or place was chosen meanwhile
+    drawStores(won, won.length ? won : nearest);
+    $('status').textContent = won.length
+      ? `${card.dataset.name}: за ${WIN_DAYS} дней крупно выигрывал в оранжевых магазинах (${won.length}). Есть ли он там сейчас, узнайте по телефону.`
+      : `${card.dataset.name}: рядом за ${WIN_DAYS} дней крупных выигрышей не было. Продаваться он всё равно может.`;
+  } catch (error) {
+    if (card === picked) $('status').textContent = `Не удалось загрузить выигрыши: ${error.message}`;
+  }
+}
+
+$('tickets').addEventListener('click', event => {
+  const card = event.target.closest('.ticket');
+  if (!card) return;
+  picked?.classList.remove('picked');
+  picked = card === picked ? null : card;   // a second click clears the choice
+  picked?.classList.add('picked');
+  $('side').scrollIntoView({ behavior: 'smooth' });   // on a phone the map is above the list
+  refreshMap();
+});
 
 async function showStores(latitude, longitude) {
   const search = ++lastSearch;
@@ -164,22 +234,12 @@ async function showStores(latitude, longitude) {
   me.setLngLat([longitude, latitude]).addTo(map);
   try {
     // Rounded to about 100 m: the lottery site does not need the exact position.
-    const stores = await getJson(`/v2/retailers/nearby?latitude=${latitude.toFixed(3)}&longitude=${longitude.toFixed(3)}`);
+    const found = await getJson(`/v2/retailers/nearby?latitude=${latitude.toFixed(3)}&longitude=${longitude.toFixed(3)}`);
     await mapReady;
     if (search !== lastSearch) return;   // a newer point was chosen meanwhile
-    if (!stores.length) { $('status').textContent = 'Рядом магазинов нет.'; return; }
-    map.getSource('stores').setData({
-      type: 'FeatureCollection',
-      features: stores.map(s => ({
-        type: 'Feature',
-        properties: { name: s.name, address: `${s.address}, ${s.city}`, phone: s.phone },
-        geometry: { type: 'Point', coordinates: [s.longitude, s.latitude] },
-      })),
-    });
-    const bounds = new maplibregl.LngLatBounds([longitude, latitude], [longitude, latitude]);
-    stores.slice(0, 25).forEach(s => bounds.extend([s.longitude, s.latitude]));
-    map.fitBounds(bounds, { padding: 50, maxZoom: 15 });
-    $('status').textContent = `Магазинов на карте: ${stores.length}. Ближайший: ${stores[0].name}, ${milesFromMe(stores[0].longitude, stores[0].latitude)}. Другое место — щёлкните по карте.`;
+    if (!found.length) { $('status').textContent = 'Рядом магазинов нет.'; return; }
+    stores = found;
+    refreshMap();
   } catch (error) {
     $('status').textContent = `Не удалось загрузить магазины: ${error.message}`;
   }
