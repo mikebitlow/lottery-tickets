@@ -24,11 +24,16 @@
   #side { display: flex; flex-direction: column; }
   #bar { display: flex; gap: 12px; align-items: center; padding: 10px 16px; background: #fff; border-bottom: 1px solid #dfe3e8; }
   #bar button { font: inherit; padding: 6px 12px; border: 0; border-radius: 6px; background: #1f5fd0; color: #fff; cursor: pointer; white-space: nowrap; }
+  #bar #switch { display: flex; flex: none; border: 1px solid #1f5fd0; border-radius: 6px; overflow: hidden; }
+  #bar #switch button { border-radius: 0; background: #fff; color: #1f5fd0; }
+  #bar #switch button.on { background: #1f5fd0; color: #fff; }
+  .route { display: inline-block; margin-top: 8px; padding: 7px 12px; border-radius: 6px; background: #1f5fd0; color: #fff; text-decoration: none; }
   #map { flex: 1; }
   @media (max-width: 820px) {
     main { display: flex; flex-direction: column-reverse; height: auto; }
     #list { overflow: visible; }
     #map { flex: none; height: 55vh; }
+    #bar { flex-wrap: wrap; }
   }
 </style>
 </head>
@@ -40,6 +45,7 @@
   </section>
   <section id="side">
     <div id="bar">
+      <div id="switch"><button id="all" class="on">Все магазины</button><button id="sold">Где продавали билет</button></div>
       <button id="locate">Где я</button>
       <span id="status"></span>
     </div>
@@ -47,6 +53,7 @@
   </section>
 </main>
 
+<script src="stores.js"></script>
 <script type="module">
 import * as maplibregl from 'https://unpkg.com/maplibre-gl@6.23.1/dist/maplibre-gl.mjs';
 
@@ -139,158 +146,179 @@ showTickets().catch(error => { $('tickets').textContent = `Не удалось �
 const map = new maplibregl.Map({
   container: 'map',
   style: 'https://tiles.openfreemap.org/styles/liberty',
-  center: [-71.8, 42.25],   // Massachusetts
-  zoom: 7,
+  bounds: [[-73.55, 41.2], [-69.85, 42.92]],   // Massachusetts
 });
 map.addControl(new maplibregl.NavigationControl());
 const mapReady = map.once('load').then(() => {
-  map.addSource('stores', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+  map.addSource('stores', { type: 'geojson', data: storePoints() });
   map.addLayer({
     id: 'stores', type: 'circle', source: 'stores',
     layout: { 'circle-sort-key': ['case', ['get', 'won'], 1, 0] },   // orange dots on top
     paint: {
-      'circle-radius': ['case', ['get', 'won'], 11, 8],
+      'circle-radius': ['interpolate', ['linear'], ['zoom'],
+        7, ['case', ['get', 'won'], 5, 2],
+        11, ['case', ['get', 'won'], 8, 5],
+        14, ['case', ['get', 'won'], 11, 8]],
       'circle-color': ['case', ['get', 'won'], '#e8710a', '#0b7a43'],
-      'circle-stroke-width': 2, 'circle-stroke-color': '#fff',
+      'circle-stroke-width': ['interpolate', ['linear'], ['zoom'], 7, 0.5, 12, 2],
+      'circle-stroke-color': '#fff',
     },
   });
   map.on('mouseenter', 'stores', () => { map.getCanvas().style.cursor = 'pointer'; });
   map.on('mouseleave', 'stores', () => { map.getCanvas().style.cursor = ''; });
 });
 
+const placeKey = (name, city) => `${name}|${city}`.toUpperCase().replace(/[^A-Z0-9|]/g, '');
+
+// STORES comes from stores.js: the lottery site has no request for the whole state.
+const stores = STORES.map(([name, address, city, phone, lng, lat]) => ({ name, address, city, phone, lng, lat, key: placeKey(name, city) }));
+const sameName = new Map();
+stores.forEach(s => sameName.set(s.key, (sameName.get(s.key) ?? 0) + 1));
+
+let picked = null;          // the ticket card chosen in the list
+let winDates = new Map();   // store key -> dates of the picked game's big wins, the newest first
+let onlySold = false;       // the switch: every store, or only those where the ticket was sold
+let here = null;            // known only after "Где я"
 const me = new maplibregl.Marker({ color: '#d02f2f' });
-// Counted here because the API leaves "distance" out of some replies.
-function milesFromMe(longitude, latitude) {
-  const miles = me.getLngLat().distanceTo(new maplibregl.LngLat(longitude, latitude)) / 1609.344;
-  return miles.toLocaleString('ru-RU', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + ' мили';
-}
-let lastSearch = 0;
-let stores = [];     // the nearest first
-let picked = null;   // the ticket card chosen in the list
 const popup = new maplibregl.Popup();
 
-// winDates: store -> dates of its big wins, the newest first.
-function drawStores(winDates, inView) {
-  popup.remove();   // it may show a date for the previous ticket
-  map.getSource('stores').setData({
+function storePoints() {
+  return {
     type: 'FeatureCollection',
-    features: stores.map(s => ({
+    features: stores.map((s, index) => ({
       type: 'Feature',
-      properties: {
-        name: s.name, address: `${s.address}, ${s.city}`, phone: s.phone,
-        won: winDates.has(s), lastWin: winDates.get(s)?.[0] ?? '', wins: winDates.get(s)?.length ?? 0,
-        sameName: stores.filter(other => placeKey(other.name, other.city) === placeKey(s.name, s.city)).length,
-      },
-      geometry: { type: 'Point', coordinates: [s.longitude, s.latitude] },
+      properties: { index, won: winDates.has(s.key) },
+      geometry: { type: 'Point', coordinates: [s.lng, s.lat] },
     })),
-  });
-  const bounds = new maplibregl.LngLatBounds(me.getLngLat(), me.getLngLat());
-  inView.forEach(s => bounds.extend([s.longitude, s.latitude]));
+  };
+}
+
+function showStatus() {
+  const name = picked?.dataset.name;
+  const won = stores.filter(s => winDates.has(s.key)).length;
+  $('status').textContent =
+    !picked && onlySold ? 'Нажмите на билет в списке: останутся только магазины, где его продавали.'
+    : !picked ? `Магазинов на карте: ${stores.length.toLocaleString('ru-RU')} (список от ${new Date(STORES_DATE + 'T00:00').toLocaleDateString('ru-RU')}).`
+    : won ? `${name}: оранжевых магазинов ${won}, там он крупно выигрывал за ${WIN_DAYS} дней. Нажмите на магазин: дата, телефон, маршрут.`
+    : `${name}: за ${WIN_DAYS} дней крупных выигрышей не было. Продаваться он всё равно может.`;
+}
+
+function applySwitch() {
+  $('all').classList.toggle('on', !onlySold);
+  $('sold').classList.toggle('on', onlySold);
+  popup.remove();
+  map.setFilter('stores', onlySold && picked ? ['get', 'won'] : null);
+}
+
+const milesFromMe = s => here.distanceTo(new maplibregl.LngLat(s.lng, s.lat)) / 1609.344;
+
+// Shows me and the closest stores: the orange ones if there are any.
+function zoomToMe() {
+  const won = stores.filter(s => winDates.has(s.key));
+  const nearest = (won.length ? won : stores).toSorted((a, b) => milesFromMe(a) - milesFromMe(b)).slice(0, won.length ? 8 : 25);
+  const bounds = new maplibregl.LngLatBounds(here, here);
+  nearest.forEach(s => bounds.extend([s.lng, s.lat]));
   map.fitBounds(bounds, { padding: 50, maxZoom: 15 });
 }
 
-const placeKey = (name, city) => `${name}|${city}`.toUpperCase().replace(/[^A-Z0-9|]/g, '');
+const DAY = 24 * 3600 * 1000;
+const isoDay = time => new Date(time).toISOString().slice(0, 10);
+
+// The server sends at most 1000 wins at once. Longer lists are split by date,
+// because reading them page by page repeats some rows and loses others.
+async function winsBetween(game, from, to) {
+  const reply = await getJson(`/v1/winners/query?${new URLSearchParams({ start_index: 0, count: 1000, games: game, date_from: from, date_to: to })}`);
+  if (reply.totalNumberOfWinners <= 1000 || from === to) return reply.pageOfWinners;
+  const middle = isoDay((Date.parse(from) + Date.parse(to)) / 2);
+  const halves = [winsBetween(game, from, middle), winsBetween(game, isoDay(Date.parse(middle) + DAY), to)];
+  return (await Promise.all(halves)).flat();
+}
 
 // Nobody publishes what each store has in stock. A recent big win at a store
 // at least shows that the game was sold there.
-async function findWins(game, around) {
-  // This filter is case-sensitive: "Worcester" works, "WORCESTER" finds nothing.
-  const cities = [...new Set(around.map(s => s.city.toLowerCase().replace(/\b[a-z]/g, c => c.toUpperCase())))];
-  const since = new Date(Date.now() - WIN_DAYS * 24 * 3600 * 1000).toISOString().slice(0, 10);
-  const query = new URLSearchParams({ start_index: 0, count: 1000, games: game, cities: cities.join(','), date_from: since });
-  const wins = (await getJson(`/v1/winners/query?${query}`)).pageOfWinners;
-  const winDates = new Map();
-  for (const store of around) {
-    const here = wins.filter(w => placeKey(w.retailer, w.retailer_location) === placeKey(store.name, store.city));
-    if (here.length) winDates.set(store, here.map(w => w.date_of_win).sort().reverse());
+async function findWins(game) {
+  const dates = new Map();
+  for (const win of await winsBetween(game, isoDay(Date.now() - WIN_DAYS * DAY), isoDay(Date.now()))) {
+    const key = placeKey(win.retailer, win.retailer_location);
+    dates.set(key, [...(dates.get(key) ?? []), win.date_of_win]);
   }
-  return winDates;
+  dates.forEach(list => list.sort().reverse());
+  return dates;
 }
 
-// The date is the day the prize was paid, not the day the ticket was bought:
-// the list peaks on Mondays and nearly stops at weekends.
-function lastWinText(date, wins, sameName) {
-  const day = new Date(date + 'T00:00');
-  const ago = new Intl.RelativeTimeFormat('ru', { numeric: 'auto' }).format(-Math.floor((Date.now() - day) / (24 * 3600 * 1000)), 'day');
-  return `<b>Крупный приз забрали: ${day.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' })} (${ago})`
-    + (wins > 1 ? `, всего за ${WIN_DAYS} дней: ${wins}` : '') + '</b><br>'
-    + (sameName > 1 ? `Магазинов с таким названием рядом ${sameName}: в каком выиграли, неизвестно.<br>` : '');
-}
-
-async function refreshMap() {
-  if (!stores.length) { $('status').textContent = 'Сначала укажите место: кнопка «Где я» или щелчок по карте.'; return; }
-  const nearest = stores.slice(0, 25);
-  if (!picked) {
-    drawStores(new Map(), nearest);
-    $('status').textContent = `Магазинов на карте: ${stores.length}. Ближайший: ${stores[0].name}, ${milesFromMe(stores[0].longitude, stores[0].latitude)}. Другое место — щёлкните по карте.`;
-    return;
+async function pickTicket(card) {
+  picked?.classList.remove('picked');
+  picked = card === picked ? null : card;   // a second click clears the choice
+  picked?.classList.add('picked');
+  const chosen = picked;
+  let found = new Map(), failure = null;
+  if (chosen) {
+    $('status').textContent = 'Ищу, где он выигрывал…';
+    try { found = await findWins(chosen.dataset.game); } catch (error) { failure = error; }
   }
-  const card = picked, around = stores;
-  drawStores(new Map(), nearest);
-  $('status').textContent = 'Ищу, где он выигрывал…';
-  try {
-    const winDates = await findWins(card.dataset.game, around);
-    if (card !== picked || around !== stores) return;   // another ticket or place was chosen meanwhile
-    drawStores(winDates, winDates.size ? [...winDates.keys()] : nearest);
-    $('status').textContent = winDates.size
-      ? `${card.dataset.name}: за ${WIN_DAYS} дней крупно выигрывал в оранжевых магазинах (${winDates.size}). Нажмите на магазин: там дата и телефон.`
-      : `${card.dataset.name}: рядом за ${WIN_DAYS} дней крупных выигрышей не было. Продаваться он всё равно может.`;
-  } catch (error) {
-    if (card === picked) $('status').textContent = `Не удалось загрузить выигрыши: ${error.message}`;
-  }
+  await mapReady;
+  if (chosen !== picked) return;   // another ticket was chosen meanwhile
+  winDates = found;
+  map.getSource('stores').setData(storePoints());
+  applySwitch();
+  showStatus();
+  if (failure) $('status').textContent = `Не удалось загрузить выигрыши: ${failure.message}`;
+  else if (here && chosen) zoomToMe();
 }
 
 $('tickets').addEventListener('click', event => {
   const card = event.target.closest('.ticket');
   if (!card) return;
-  picked?.classList.remove('picked');
-  picked = card === picked ? null : card;   // a second click clears the choice
-  picked?.classList.add('picked');
   $('side').scrollIntoView({ behavior: 'smooth' });   // on a phone the map is above the list
-  refreshMap();
+  pickTicket(card);
 });
 
-async function showStores(latitude, longitude) {
-  const search = ++lastSearch;
-  $('status').textContent = 'Ищу магазины…';
-  me.setLngLat([longitude, latitude]).addTo(map);
-  try {
-    // Rounded to about 100 m: the lottery site does not need the exact position.
-    const found = await getJson(`/v2/retailers/nearby?latitude=${latitude.toFixed(3)}&longitude=${longitude.toFixed(3)}`);
-    await mapReady;
-    if (search !== lastSearch) return;   // a newer point was chosen meanwhile
-    if (!found.length) { $('status').textContent = 'Рядом магазинов нет.'; return; }
-    stores = found;
-    refreshMap();
-  } catch (error) {
-    $('status').textContent = `Не удалось загрузить магазины: ${error.message}`;
-  }
+async function setSwitch(value) {
+  onlySold = value;
+  await mapReady;
+  applySwitch();
+  showStatus();
+}
+$('all').addEventListener('click', () => setSwitch(false));
+$('sold').addEventListener('click', () => setSwitch(true));
+
+// The date is the day the prize was paid, not the day the ticket was bought:
+// the list peaks on Mondays and nearly stops at weekends.
+function lastWinText(dates, twins) {
+  const day = new Date(dates[0] + 'T00:00');
+  const ago = new Intl.RelativeTimeFormat('ru', { numeric: 'auto' }).format(-Math.floor((Date.now() - day) / DAY), 'day');
+  return `<b>Крупный приз забрали: ${day.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' })} (${ago})`
+    + (dates.length > 1 ? `, всего за ${WIN_DAYS} дней: ${dates.length}` : '') + '</b><br>'
+    + (twins > 1 ? `Магазинов с таким названием в городе ${twins}: в каком выиграли, неизвестно.<br>` : '');
 }
 
-map.on('click', async event => {
-  await mapReady;
-  const store = map.queryRenderedFeatures(event.point, { layers: ['stores'] })[0];
-  if (!store) { showStores(event.lngLat.lat, event.lngLat.lng); return; }
-  const { name, address, phone, won, lastWin, wins, sameName } = store.properties;
-  const [lng, lat] = store.geometry.coordinates;
-  popup.setLngLat([lng, lat]).setHTML(
-    `<b>${esc(name)}</b><br>${esc(address)}<br>${esc(phone)}<br>${milesFromMe(lng, lat)}<br>
-     ${won ? lastWinText(lastWin, wins, sameName) : ''}
-     <a href="https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}" target="_blank" rel="noopener">Маршрут</a>`
-  ).addTo(map);
+map.on('click', 'stores', event => {
+  const s = stores[event.features[0].properties.index];
+  const dates = winDates.get(s.key);
+  const distance = here ? `${milesFromMe(s).toLocaleString('ru-RU', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} мили<br>` : '';
+  popup.setLngLat([s.lng, s.lat]).setHTML(
+    `<b>${esc(s.name)}</b><br>${esc(s.address)}, ${esc(s.city)}<br>${esc(s.phone)}<br>${distance}
+     ${dates ? lastWinText(dates, sameName.get(s.key)) : ''}
+     <a class="route" href="https://www.google.com/maps/dir/?api=1&destination=${s.lat},${s.lng}" target="_blank" rel="noopener">Маршрут в Google Картах</a>`
+  );
+  setTimeout(() => popup.addTo(map));   // after the popup has closed itself on this same click
 });
 
-function locate() {
+$('locate').addEventListener('click', () => {
   $('status').textContent = 'Определяю место…';
   navigator.geolocation.getCurrentPosition(
-    position => showStores(position.coords.latitude, position.coords.longitude),
-    () => { $('status').textContent = 'Место не определено. Разрешите доступ в браузере или щёлкните по карте.'; },
+    position => {
+      here = new maplibregl.LngLat(position.coords.longitude, position.coords.latitude);
+      me.setLngLat(here).addTo(map);
+      zoomToMe();
+      showStatus();
+    },
+    () => { $('status').textContent = 'Место не определено. Разрешите доступ к нему в браузере.'; },
     { timeout: 15000 },
   );
-}
+});
 
-$('locate').addEventListener('click', locate);
-locate();
+showStatus();
 </script>
 </body>
 </html>
