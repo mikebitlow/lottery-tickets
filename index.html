@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
 <title>Какие лотерейные билеты купить</title>
 <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@6.23.1/dist/maplibre-gl.css">
 <style>
@@ -166,13 +167,20 @@ function milesFromMe(longitude, latitude) {
 let lastSearch = 0;
 let stores = [];     // the nearest first
 let picked = null;   // the ticket card chosen in the list
+const popup = new maplibregl.Popup();
 
-function drawStores(won, inView) {
+// winDates: store -> dates of its big wins, the newest first.
+function drawStores(winDates, inView) {
+  popup.remove();   // it may show a date for the previous ticket
   map.getSource('stores').setData({
     type: 'FeatureCollection',
     features: stores.map(s => ({
       type: 'Feature',
-      properties: { name: s.name, address: `${s.address}, ${s.city}`, phone: s.phone, won: won.includes(s) },
+      properties: {
+        name: s.name, address: `${s.address}, ${s.city}`, phone: s.phone,
+        won: winDates.has(s), lastWin: winDates.get(s)?.[0] ?? '', wins: winDates.get(s)?.length ?? 0,
+        sameName: stores.filter(other => placeKey(other.name, other.city) === placeKey(s.name, s.city)).length,
+      },
       geometry: { type: 'Point', coordinates: [s.longitude, s.latitude] },
     })),
   });
@@ -191,27 +199,41 @@ async function findWins(game, around) {
   const since = new Date(Date.now() - WIN_DAYS * 24 * 3600 * 1000).toISOString().slice(0, 10);
   const query = new URLSearchParams({ start_index: 0, count: 1000, games: game, cities: cities.join(','), date_from: since });
   const wins = (await getJson(`/v1/winners/query?${query}`)).pageOfWinners;
-  const places = new Set(wins.map(w => placeKey(w.retailer, w.retailer_location)));
-  return around.filter(s => places.has(placeKey(s.name, s.city)));
+  const winDates = new Map();
+  for (const store of around) {
+    const here = wins.filter(w => placeKey(w.retailer, w.retailer_location) === placeKey(store.name, store.city));
+    if (here.length) winDates.set(store, here.map(w => w.date_of_win).sort().reverse());
+  }
+  return winDates;
+}
+
+// The date is the day the prize was paid, not the day the ticket was bought:
+// the list peaks on Mondays and nearly stops at weekends.
+function lastWinText(date, wins, sameName) {
+  const day = new Date(date + 'T00:00');
+  const ago = new Intl.RelativeTimeFormat('ru', { numeric: 'auto' }).format(-Math.floor((Date.now() - day) / (24 * 3600 * 1000)), 'day');
+  return `<b>Крупный приз забрали: ${day.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' })} (${ago})`
+    + (wins > 1 ? `, всего за ${WIN_DAYS} дней: ${wins}` : '') + '</b><br>'
+    + (sameName > 1 ? `Магазинов с таким названием рядом ${sameName}: в каком выиграли, неизвестно.<br>` : '');
 }
 
 async function refreshMap() {
   if (!stores.length) { $('status').textContent = 'Сначала укажите место: кнопка «Где я» или щелчок по карте.'; return; }
   const nearest = stores.slice(0, 25);
   if (!picked) {
-    drawStores([], nearest);
+    drawStores(new Map(), nearest);
     $('status').textContent = `Магазинов на карте: ${stores.length}. Ближайший: ${stores[0].name}, ${milesFromMe(stores[0].longitude, stores[0].latitude)}. Другое место — щёлкните по карте.`;
     return;
   }
   const card = picked, around = stores;
-  drawStores([], nearest);
+  drawStores(new Map(), nearest);
   $('status').textContent = 'Ищу, где он выигрывал…';
   try {
-    const won = await findWins(card.dataset.game, around);
+    const winDates = await findWins(card.dataset.game, around);
     if (card !== picked || around !== stores) return;   // another ticket or place was chosen meanwhile
-    drawStores(won, won.length ? won : nearest);
-    $('status').textContent = won.length
-      ? `${card.dataset.name}: за ${WIN_DAYS} дней крупно выигрывал в оранжевых магазинах (${won.length}). Есть ли он там сейчас, узнайте по телефону.`
+    drawStores(winDates, winDates.size ? [...winDates.keys()] : nearest);
+    $('status').textContent = winDates.size
+      ? `${card.dataset.name}: за ${WIN_DAYS} дней крупно выигрывал в оранжевых магазинах (${winDates.size}). Нажмите на магазин: там дата и телефон.`
       : `${card.dataset.name}: рядом за ${WIN_DAYS} дней крупных выигрышей не было. Продаваться он всё равно может.`;
   } catch (error) {
     if (card === picked) $('status').textContent = `Не удалось загрузить выигрыши: ${error.message}`;
@@ -249,10 +271,11 @@ map.on('click', async event => {
   await mapReady;
   const store = map.queryRenderedFeatures(event.point, { layers: ['stores'] })[0];
   if (!store) { showStores(event.lngLat.lat, event.lngLat.lng); return; }
-  const { name, address, phone } = store.properties;
+  const { name, address, phone, won, lastWin, wins, sameName } = store.properties;
   const [lng, lat] = store.geometry.coordinates;
-  new maplibregl.Popup().setLngLat([lng, lat]).setHTML(
+  popup.setLngLat([lng, lat]).setHTML(
     `<b>${esc(name)}</b><br>${esc(address)}<br>${esc(phone)}<br>${milesFromMe(lng, lat)}<br>
+     ${won ? lastWinText(lastWin, wins, sameName) : ''}
      <a href="https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}" target="_blank" rel="noopener">Маршрут</a>`
   ).addTo(map);
 });
